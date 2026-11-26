@@ -24,6 +24,7 @@ import type { InternalBlockDefinition } from '@/shared/markdown/types'
 import { handleNotionError } from '@/shared/utils/error-handler'
 import { formatNotionId } from '@/shared/utils/id'
 import { formatOutput } from '@/shared/utils/output'
+import { toStringArray } from '@/shared/utils/type-guards'
 
 import {
   type CommandOptions,
@@ -39,7 +40,12 @@ import {
 
 type WorkspaceOptions = CommandOptions & { workspaceId?: string }
 type ListPageOptions = CommandOptions & { workspaceId: string; depth?: string }
-type LoadPageChunkOptions = WorkspaceOptions & { limit?: string; backlinks?: boolean }
+type LoadPageChunkOptions = WorkspaceOptions & {
+  limit?: string
+  backlinks?: boolean
+  recursive?: boolean
+  depth?: string
+}
 type CreatePageOptions = WorkspaceOptions & {
   parent?: string
   title: string
@@ -261,9 +267,57 @@ async function listAction(options: ListPageOptions): Promise<void> {
   }
 }
 
+const SYNC_RECORD_BATCH_SIZE = 100
+const CHILD_PAGE_TYPES = new Set(['page', 'collection_view_page'])
+
+function parseDepth(options: LoadPageChunkOptions): number {
+  if (options.depth === undefined) return options.recursive ? Number.POSITIVE_INFINITY : 1
+  const depth = Number(options.depth)
+  if (!Number.isInteger(depth) || depth < 1) {
+    throw new Error('--depth must be a positive integer')
+  }
+  return depth
+}
+
+// loadPageChunk leaves out what sits inside collapsed toggles, so the missing descendants are fetched
+// one depth level at a time. Child pages are not entered: their content belongs to a page of its own.
+async function loadNestedBlocks(
+  tokenV2: string,
+  blocks: Record<string, Record<string, unknown>>,
+  pageId: string,
+  maxDepth: number,
+): Promise<void> {
+  const seen = new Set([pageId])
+  const unseen = (ids: string[]): string[] => {
+    const fresh = [...new Set(ids)].filter((id) => !seen.has(id))
+    for (const id of fresh) seen.add(id)
+    return fresh
+  }
+  const childIdsOf = (id: string): string[] => {
+    const block = getRecordValue(blocks[id])
+    return block && !CHILD_PAGE_TYPES.has(block.type as string) ? toStringArray(block.content) : []
+  }
+
+  let levelIds = unseen(toStringArray(getRecordValue(blocks[pageId])?.content))
+  for (let depth = 1; levelIds.length > 0; depth++) {
+    const missingIds = levelIds.filter((id) => !blocks[id])
+    for (let i = 0; i < missingIds.length; i += SYNC_RECORD_BATCH_SIZE) {
+      const response = (await internalRequest(tokenV2, 'syncRecordValues', {
+        requests: missingIds
+          .slice(i, i + SYNC_RECORD_BATCH_SIZE)
+          .map((id) => ({ pointer: { table: 'block', id }, version: -1 })),
+      })) as SyncRecordValuesResponse
+      Object.assign(blocks, response.recordMap.block)
+    }
+    if (depth >= maxDepth) break
+    levelIds = unseen(levelIds.flatMap(childIdsOf))
+  }
+}
+
 async function getAction(rawPageId: string, options: LoadPageChunkOptions): Promise<void> {
   const pageId = formatNotionId(rawPageId)
   try {
+    const maxDepth = parseDepth(options)
     const creds = await getCredentialsOrExit()
     const ctx = await ensureWorkspaceContext(creds, options.workspaceId, pageId)
     await resolveAndSetActiveUserId(ctx.tokenV2, ctx.workspaceId, {
@@ -272,7 +326,7 @@ async function getAction(rawPageId: string, options: LoadPageChunkOptions): Prom
 
     let cursor: { stack: unknown[] } = { stack: [] }
     let chunkNumber = 0
-    const blocks: Record<string, BlockRecord> = {}
+    const blocks: Record<string, Record<string, unknown>> = {}
     const extraRecordMap: Record<string, Record<string, unknown>> = {}
 
     do {
@@ -294,7 +348,11 @@ async function getAction(rawPageId: string, options: LoadPageChunkOptions): Prom
       chunkNumber += 1
     } while (cursor.stack.length > 0)
 
-    const result = formatPageGet(blocks as unknown as Record<string, Record<string, unknown>>, pageId, extraRecordMap)
+    if (maxDepth > 1) {
+      await loadNestedBlocks(ctx.tokenV2, blocks, pageId, maxDepth)
+    }
+
+    const result = formatPageGet(blocks, pageId, extraRecordMap)
 
     if (options.backlinks) {
       const backlinksResponse = (await internalRequest(ctx.tokenV2, 'getBacklinksForBlock', {
@@ -780,6 +838,8 @@ export const pageCommand = new Command('page')
       .argument('<page_id>')
       .option('--workspace-id <id>', WORKSPACE_ID_OPTION_DESC)
       .option('--limit <n>', 'Block limit')
+      .option('--recursive', 'Include nested blocks (e.g. collapsed toggle contents) at every depth')
+      .option('--depth <n>', 'Include nested blocks down to n levels (1 = top-level blocks only)')
       .option('--backlinks', 'Include backlinks (pages that link to this page)')
       .option('--pretty', 'Pretty print JSON output')
       .action(getAction),

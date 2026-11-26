@@ -446,6 +446,80 @@ describe('PageCommand', () => {
     expect(result.blocks[1].text).toBe('Block 2')
   })
 
+  describe('page get nested blocks', () => {
+    const records: Record<string, Record<string, unknown>> = {
+      'page-1': { id: 'page-1', type: 'page', content: ['toggle-1', 'subpage-1'], properties: { title: [['Notes']] } },
+      'toggle-1': { id: 'toggle-1', type: 'toggle', content: ['bullet-1'], properties: { title: [['Week 1']] } },
+      'subpage-1': { id: 'subpage-1', type: 'page', content: ['sub-block-1'], properties: { title: [['Sub']] } },
+      'bullet-1': { id: 'bullet-1', type: 'bulleted_list', content: ['bullet-2'], properties: { title: [['Parent']] } },
+      'bullet-2': { id: 'bullet-2', type: 'bulleted_list', properties: { title: [['Child']] } },
+      'sub-block-1': { id: 'sub-block-1', type: 'text', properties: { title: [['Inside sub page']] } },
+    }
+    const toRecordMap = (ids: string[]) =>
+      Object.fromEntries(ids.map((id) => [id, { value: { value: records[id], role: 'reader' } }]))
+
+    async function runPageGet(flags: string[]) {
+      const syncRequests: string[][] = []
+      const mockInternalRequest = mock(async (_tokenV2: string, endpoint: string, body: any) => {
+        if (endpoint === 'loadPageChunk') {
+          return { cursor: { stack: [] }, recordMap: { block: toRecordMap(['page-1', 'toggle-1', 'subpage-1']) } }
+        }
+        if (endpoint === 'syncRecordValues') {
+          const ids = body.requests.map((request: any) => request.pointer.id)
+          syncRequests.push(ids)
+          return { recordMap: { block: toRecordMap(ids) } }
+        }
+        return {}
+      })
+
+      mock.module('../client', () => ({
+        internalRequest: mockInternalRequest,
+      }))
+
+      mock.module('./helpers', () => ({
+        getCredentialsOrExit: mock(async () => ({ token_v2: 'test-token' })),
+        resolveAndSetActiveUserId: mock(async () => {}),
+        ensureWorkspaceContext: mock(async (_creds, workspaceId) => ({
+          workspaceId: workspaceId ?? 'space-mock',
+          tokenV2: 'test-token',
+          workspaceSource: 'explicit',
+        })),
+      }))
+
+      const { pageCommand } = await import('./page')
+      const output: string[] = []
+      const originalLog = console.log
+      console.log = (msg: string) => output.push(msg)
+      try {
+        await pageCommand.parseAsync(['get', 'page-1', '--workspace-id', 'space-123', ...flags], { from: 'user' })
+      } finally {
+        console.log = originalLog
+      }
+
+      const endpoints = mockInternalRequest.mock.calls.map((call) => call[1])
+      return { result: JSON.parse(output[0]), syncRequests, endpoints }
+    }
+
+    test('--recursive fetches nested blocks one level per call and skips child pages', async () => {
+      const { result, syncRequests, endpoints } = await runPageGet(['--recursive'])
+
+      const toggle = result.blocks[0]
+      expect(toggle.text).toBe('Week 1')
+      expect(toggle.children[0].text).toBe('Parent')
+      expect(toggle.children[0].children[0].text).toBe('Child')
+      expect(endpoints.filter((endpoint) => endpoint === 'loadPageChunk').length).toBe(1)
+      expect(syncRequests).toEqual([['bullet-1'], ['bullet-2']])
+    })
+
+    test('--depth stops fetching below the given level', async () => {
+      const { result, syncRequests } = await runPageGet(['--depth', '2'])
+
+      expect(result.blocks[0].children[0].text).toBe('Parent')
+      expect(result.blocks[0].children[0].children).toEqual([])
+      expect(syncRequests).toEqual([['bullet-1']])
+    })
+  })
+
   test('page get includes backlinks when --backlinks flag is set', async () => {
     const mockInternalRequest = mock(async (_tokenV2: string, endpoint: string) => {
       if (endpoint === 'loadPageChunk') {

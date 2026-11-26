@@ -4,18 +4,20 @@ This document outlines common workflows and patterns for interacting with Notion
 
 ## 1. Reading Page Content Recursively
 
-To get the full content of a page, you need to retrieve the page object and then its child blocks. If those blocks have children (e.g., nested lists, columns), you may need to fetch those recursively.
+`page get` returns the top-level blocks, but blocks inside collapsed toggles are left out. Add `--recursive` to load every nested block in one command; nested blocks appear under `children`. Child pages are not entered.
 
 ```bash
-# 1. Get page metadata
-vibe-notion page get <page_id> --workspace-id <workspace_id>
+# Whole page, including collapsed toggle contents
+vibe-notion page get <page_id> --workspace-id <workspace_id> --recursive
 
-# 2. List direct children
-vibe-notion block children <page_id> --workspace-id <workspace_id>
+# Limit how deep to go (1 = top-level blocks only)
+vibe-notion page get <page_id> --workspace-id <workspace_id> --depth 2
 
-# 3. For any block that has "has_children: true", fetch its children
-vibe-notion block children <block_id> --workspace-id <workspace_id>
+# Just one toggle (or any block) and everything under it
+vibe-notion page get <block_id> --workspace-id <workspace_id> --recursive
 ```
+
+Do not walk the tree with repeated `block children` calls: `--recursive` fetches each depth level in a batch, so a page with hundreds of nested blocks takes a handful of requests instead of one per block.
 
 ## 2. Querying a Database and Processing Results
 

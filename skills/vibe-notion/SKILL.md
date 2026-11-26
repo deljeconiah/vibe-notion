@@ -184,6 +184,13 @@ vibe-notion page get <page_id> --workspace-id <workspace_id> --pretty
 vibe-notion page get <page_id> --workspace-id <workspace_id> --limit 50
 vibe-notion page get <page_id> --workspace-id <workspace_id> --backlinks --pretty
 
+# Include nested blocks (collapsed toggle contents, nested lists) as `children`, in one call
+vibe-notion page get <page_id> --workspace-id <workspace_id> --recursive --pretty
+vibe-notion page get <page_id> --workspace-id <workspace_id> --depth 3 --pretty
+
+# Read only one block's subtree (e.g. a single toggle) by passing its block ID
+vibe-notion page get <block_id> --workspace-id <workspace_id> --recursive --pretty
+
 # Create a new page (--parent is optional; omit to create at workspace root)
 vibe-notion page create --workspace-id <workspace_id> --parent <parent_id> --title "My Page" --pretty
 vibe-notion page create --workspace-id <workspace_id> --title "New Root Page" --pretty
